@@ -1,7 +1,8 @@
 name: Mac install test
 
-# Repeats a real install of the released Mac app: the downloaded zip, unpacked into /Applications and opened through
-# LaunchServices, on each macOS the runners offer. Runs only on its own test branch; builds and releases nothing.
+# Opens the released Mac app the way a browser download is opened: still marked as downloaded, from /Applications.
+# Shows what macOS puts on the screen on the first and the second try, after the message is closed, and after the mark
+# is removed. Runs only on its own test branch; builds and releases nothing.
 
 on:
   push:
@@ -15,72 +16,51 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-14, macos-15, macos-26]
+        os: [macos-15, macos-26]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 12
     steps:
-      - name: Install the released app and open it as a user does
+      - name: Open the downloaded app while macOS still blocks it
+        timeout-minutes: 8
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set +e
           mkdir -p shots
           DATA="$HOME/Library/Application Support/Huginn"
-          REPORTS="$HOME/Library/Logs/DiagnosticReports"
-          sw_vers; uname -m; spctl --status
+          APP=/Applications/Huginn.app
+          sw_vers; spctl --status
           gh release download v2.0.73 -R "$GITHUB_REPOSITORY" -p Huginn-macOS.zip
           ditto -x -k Huginn-macOS.zip /Applications
-          APP=/Applications/Huginn.app
-          codesign --verify --deep --strict --verbose=2 "$APP"
-          spctl -a -vv "$APP"
+          xattr -r -w com.apple.quarantine "0081;$(printf %x "$(date +%s)");Safari;$(uuidgen)" "$APP"
 
-          check() {
-            echo "::group::$1"
-            START=$(date '+%Y-%m-%d %H:%M:%S')
-            touch "$RUNNER_TEMP/mark"
-            open "$APP"; echo "open exit code $?"
-            sleep 20
-            echo "--- process"; pgrep -lx Huginn || echo "NOT RUNNING"
-            echo "--- huginn.log"; tail -25 "$DATA/huginn.log" 2>/dev/null || echo "no log"
-            echo "--- crash reports"
-            find "$REPORTS" /Library/Logs/DiagnosticReports -iname 'Huginn*' -newer "$RUNNER_TEMP/mark" 2>/dev/null | while read -r f; do echo "$f"; head -c 6000 "$f"; echo; done
-            echo "--- system log"
-            log show --start "$START" --style compact --predicate 'process == "Huginn" OR eventMessage CONTAINS[c] "io.github.bohdanroshko1.huginn"' 2>/dev/null | grep -iE 'error|fault|denied|reject|crash|kill|exit|abort|exception|statusitem|menu ?bar|quarantine|gatekeeper|assess' | cut -c1-300 | tail -40
+          look() {
+            sleep 12
+            echo "=== $1"
+            ps -axo pid,stat,etime,comm | grep -i '[H]uginn' || echo "no Huginn process"
+            tail -4 "$DATA/huginn.log" 2>/dev/null || echo "no log"
             screencapture -x "shots/$1.png" || echo "screencapture failed"
-            echo "::endgroup::"
           }
 
-          stop() { pkill -x Huginn; sleep 3; pkill -9 -x Huginn; sleep 1; }
-
-          rm -rf "$DATA"
-          check 1-clean
-          echo "--- opened a second time"; check 2-opened-again
-          stop
-
-          # The data folder the earlier Swift app leaves behind.
-          rm -rf "$DATA"; mkdir -p "$DATA/Models" "$DATA/Recordings"
-          head -c 2000000 /dev/zero > "$DATA/Models/ggml-large-v3-turbo.bin"
-          echo '[{"id":"7C1B0E0A-4F0E-4C55-9A0B-2C8E7B1D0F11","startedAt":"2026-11-10T15:00:00Z","status":"done","transcriptPath":"/tmp/a.txt","name":"Test meeting"}]' > "$DATA/recent.json"
-          echo "old log line" > "$DATA/huginn.log"
-          check 3-old-data
-          stop
-
-          # As a browser leaves it: marked as downloaded.
-          rm -rf "$DATA"
-          xattr -r -w com.apple.quarantine "0081;$(printf %x "$(date +%s)");Safari;$(uuidgen)" "$APP"
-          spctl -a -vv "$APP"
-          check 4-quarantined
-          stop
+          ( open "$APP" > open1.txt 2>&1; echo "open 1 ended with $?" >> open1.txt ) &
+          look 1-blocked
+          ( open "$APP" > open2.txt 2>&1; echo "open 2 ended with $?" >> open2.txt ) &
+          look 2-blocked-opened-again
+          ( osascript -e 'tell application "System Events" to key code 53' > esc.txt 2>&1 ) &
+          look 3-message-closed
+          ( open "$APP" > open3.txt 2>&1; echo "open 3 ended with $?" >> open3.txt ) &
+          look 4-opened-after-closing
           xattr -cr "$APP"
-          check 5-quarantine-removed
-
-          # Started directly, so anything it prints on the way down is visible.
-          stop
-          ( "$APP/Contents/MacOS/Huginn" > direct.txt 2>&1 & echo $! > pid ); sleep 15
-          echo "--- direct start"; pgrep -lx Huginn || echo "NOT RUNNING"; head -60 direct.txt
+          ( open "$APP" > open4.txt 2>&1; echo "open 4 ended with $?" >> open4.txt ) &
+          look 5-mark-removed-old-launch-still-held
+          pkill -9 -x Huginn; sleep 2
+          ( open "$APP" > open5.txt 2>&1; echo "open 5 ended with $?" >> open5.txt ) &
+          look 6-mark-removed-fresh-start
+          head -5 open?.txt esc.txt
+          pkill -9 -x Huginn; pkill -x open
           exit 0
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: install-${{ matrix.os }}
+          name: blocked-${{ matrix.os }}
           path: shots/
